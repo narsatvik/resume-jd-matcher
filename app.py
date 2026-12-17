@@ -4,12 +4,40 @@ Built with Streamlit + Google Gemini API (free tier).
 """
 
 import json
+import re
+import time
 
 import docx
 import streamlit as st
 from google import genai
 from google.genai import errors, types
+from pydantic import BaseModel
 from pypdf import PdfReader
+
+
+# ---------- Output format the AI must follow ----------
+class MissingSkill(BaseModel):
+    skill: str
+    why_it_matters: str
+    how_to_fix: str
+
+
+class BulletRewrite(BaseModel):
+    original: str
+    rewritten: str
+
+
+class MatchResult(BaseModel):
+    match_score: int
+    verdict: str
+    matched_skills: list[str]
+    missing_skills: list[MissingSkill]
+    bullet_rewrites: list[BulletRewrite]
+    interview_questions: list[str]
+
+
+class BadAIResponse(Exception):
+    """The model answered, but not in a format we can read."""
 
 # ---------- Config ----------
 st.set_page_config(page_title="Resume ↔ JD Matcher", page_icon="🎯", layout="centered")
@@ -17,6 +45,8 @@ st.set_page_config(page_title="Resume ↔ JD Matcher", page_icon="🎯", layout=
 # Copy the exact model ID from Google AI Studio and put it in secrets as GEMINI_MODEL.
 MODEL = st.secrets.get("GEMINI_MODEL", "gemini-flash-latest")
 FEEDBACK_URL = st.secrets.get("FEEDBACK_URL", "")
+# Backup models used automatically if the main one is overloaded (503) or rate-limited (429).
+FALLBACK_MODELS = list(st.secrets.get("FALLBACK_MODELS", ["gemini-flash-latest", "gemini-3.5-flash"]))
 MAX_RESUME_CHARS = 15000
 MAX_JD_CHARS = 8000
 
@@ -84,22 +114,74 @@ def read_jd_file(uploaded_file):
     return "", (uploaded_file.getvalue(), uploaded_file.type or "image/png")
 
 
+RETRYABLE_CODES = {429, 500, 503, 504}   # rate limit / server overloaded / temporary errors
+
+
+def parse_response(response) -> dict:
+    """Turn a Gemini response into a dict, cleaning up common formatting problems."""
+    # 1. Best case: the SDK already parsed it against MatchResult
+    parsed = getattr(response, "parsed", None)
+    if isinstance(parsed, MatchResult):
+        return parsed.model_dump()
+
+    text = (getattr(response, "text", None) or "").strip()
+    if not text:
+        reason = ""
+        try:
+            reason = str(response.candidates[0].finish_reason)
+        except Exception:
+            pass
+        raise BadAIResponse(f"Empty reply from the model {reason}")
+
+    # 2. Strip ```json fences and anything before the first { / after the last }
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
+    start, end = text.find("{"), text.rfind("}")
+    if start != -1 and end > start:
+        text = text[start:end + 1]
+
+    try:
+        return MatchResult.model_validate(json.loads(text)).model_dump()
+    except Exception as e:
+        print("\n----- Unreadable AI reply (first 800 chars) -----\n", text[:800], "\n-----\n")
+        raise BadAIResponse(str(e)[:200]) from e
+
+
 @st.cache_data(show_spinner=False, ttl=3600)
 def analyse(resume: str, jd: str, model: str, jd_file: bytes | None = None, jd_mime: str | None = None) -> dict:
-    """Call Gemini once per unique (resume, JD) pair; cached to save free-tier quota."""
+    """Call Gemini once per unique (resume, JD) pair; cached to save free-tier quota.
+    If the main model is busy (503) or rate-limited (429), retry, then fall back to backup models."""
     client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
     contents = [PROMPT.format(resume=resume[:MAX_RESUME_CHARS], jd=jd[:MAX_JD_CHARS])]
     if jd_file:
         contents.append(types.Part.from_bytes(data=jd_file, mime_type=jd_mime))
-    response = client.models.generate_content(
-        model=model,
-        contents=contents,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.3,
-        ),
-    )
-    return json.loads(response.text)
+
+    models_to_try = [model] + [m for m in FALLBACK_MODELS if m != model]
+    last_error = None
+    for m in models_to_try:
+        for attempt in range(2):                       # each model: try, wait, try once more
+            try:
+                response = client.models.generate_content(
+                    model=m,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=MatchResult,      # forces the exact output format
+                        temperature=0.3,
+                        max_output_tokens=8192,           # room for the full answer, so it isn't cut off
+                    ),
+                )
+                return parse_response(response)
+            except BadAIResponse as e:
+                print(f"[{m}] attempt {attempt + 1}: unreadable reply -> {e}")
+                last_error = e
+            except errors.APIError as e:
+                print(f"[{m}] attempt {attempt + 1}: API error {e.code} {e.message}")
+                last_error = e
+                if e.code not in RETRYABLE_CODES:
+                    raise
+                if attempt == 0:
+                    time.sleep(2)
+    raise last_error
 
 
 def score_label(score: int) -> str:
@@ -164,14 +246,15 @@ if st.button("Analyse my fit", type="primary", use_container_width=True):
                 jd_attachment[1] if jd_attachment else None,
             )
         except errors.APIError as e:
-            if e.code == 429:
-                st.error("Too many people are using the tool right now (free-tier limit). "
-                         "Please wait a minute and try again.")
+            if e.code in RETRYABLE_CODES:
+                st.error("The AI service is busy right now (lots of people using it). "
+                         "Please wait a minute and click Analyse again.")
             else:
                 st.error(f"The AI service returned an error ({e.code}). Please try again shortly.")
             st.stop()
-        except (json.JSONDecodeError, KeyError):
-            st.error("The AI gave an unexpected answer. Please click Analyse again.")
+        except BadAIResponse:
+            st.error("The AI couldn't produce a complete answer this time. Please click Analyse again "
+                     "in a few seconds.")
             st.stop()
 
     st.session_state["runs"] = st.session_state.get("runs", 0) + 1
