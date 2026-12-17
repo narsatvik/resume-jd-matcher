@@ -16,10 +16,12 @@ from pypdf import PdfReader
 
 
 # ---------- Output format the AI must follow ----------
-class MissingSkill(BaseModel):
-    skill: str
-    why_it_matters: str
-    how_to_fix: str
+class Requirement(BaseModel):
+    requirement: str          # one requirement taken from the JD
+    importance: str           # "must_have" or "nice_to_have"
+    evidence_level: str       # "strong", "partial" or "none"
+    evidence: str             # short exact quote from the resume, or "" if none
+    how_to_fix: str           # one practical line (empty if strong)
 
 
 class BulletRewrite(BaseModel):
@@ -28,10 +30,11 @@ class BulletRewrite(BaseModel):
 
 
 class MatchResult(BaseModel):
-    match_score: int
-    verdict: str
-    matched_skills: list[str]
-    missing_skills: list[MissingSkill]
+    is_resume: bool
+    is_job_description: bool
+    role_title: str
+    requirements: list[Requirement]
+    summary: str
     bullet_rewrites: list[BulletRewrite]
     interview_questions: list[str]
 
@@ -50,30 +53,37 @@ FALLBACK_MODELS = list(st.secrets.get("FALLBACK_MODELS", ["gemini-flash-latest",
 MAX_RESUME_CHARS = 15000
 MAX_JD_CHARS = 8000
 
-PROMPT = """You are an experienced campus-placement recruiter and resume coach.
-Compare the candidate's RESUME with the JOB DESCRIPTION and respond ONLY with JSON
-matching this exact structure:
+PROMPT = """You are a strict campus-placement recruiter screening resumes.
+Compare the candidate's RESUME with the JOB DESCRIPTION. Work step by step:
 
-{{
-  "match_score": <integer 0-100, how well the resume fits the JD today>,
-  "verdict": "<one sentence summary of the fit>",
-  "matched_skills": ["<skill/requirement from the JD that the resume clearly shows>", ...],
-  "missing_skills": [
-    {{"skill": "<JD requirement missing or weak in resume>", "why_it_matters": "<one line>", "how_to_fix": "<one practical line>"}}
-  ],
-  "bullet_rewrites": [
-    {{"original": "<an existing bullet from the resume>", "rewritten": "<stronger version tailored to this JD>"}}
-  ],
-  "interview_questions": ["<likely interview question for this role, based on the JD and the resume>", ...]
-}}
+STEP 1: Validate the inputs.
+- is_resume: true only if the RESUME text is a person's resume/CV (education, skills, projects or experience).
+- is_job_description: true only if the JOB DESCRIPTION is a real job/internship posting (a role with
+  responsibilities or requirements). Random documents, articles, notes or resumes are NOT job descriptions.
+- If either is false, return empty lists and a one-line summary explaining what is wrong.
 
-Rules:
-- Give exactly 3 bullet_rewrites and exactly 5 interview_questions.
-- Give at most 8 matched_skills and at most 6 missing_skills, most important first.
-- In rewrites, NEVER invent experience, numbers, tools or results that are not in the resume.
-  If a metric would help, write a placeholder like [X%] so the candidate fills in the real number.
-- Use action verbs and keep each rewritten bullet under 30 words.
-- Be honest with the score: a generic resume for a specialised role should not score above 60.
+STEP 2: role_title = the job title from the JD.
+
+STEP 3: Extract 6 to 12 requirements FROM THE JOB DESCRIPTION ONLY (skills, tools, experience, education,
+domain knowledge). Mark each "must_have" (required / essential / minimum qualification) or "nice_to_have"
+(preferred / bonus / plus). If the JD doesn't say, core skills of the role are must_have.
+
+STEP 4: For each requirement, judge the evidence in the RESUME, strictly:
+- "strong": the resume shows the candidate actually USED this in a project, internship, job or achievement.
+- "partial": only listed in a skills section, a course/certificate, or a closely related but different skill.
+- "none": not in the resume. Do NOT assume or infer skills that are not written.
+- evidence: copy a short EXACT phrase (max 15 words) from the resume that proves it. If you cannot quote
+  the resume, evidence_level MUST be "none" and evidence must be "".
+- how_to_fix: for partial/none, one practical line (a project, course, or how to show it). Empty for strong.
+
+STEP 5:
+- summary: 1-2 honest sentences on the fit and the single biggest gap.
+- bullet_rewrites: exactly 3. Take existing resume bullets and tailor them to this JD. NEVER invent experience,
+  numbers, tools or results; use placeholders like [X%] for numbers the candidate must fill in.
+  Keep each under 30 words and start with an action verb.
+- interview_questions: exactly 5 likely questions for this role, based on the JD and the resume's gaps.
+
+Be strict. A fresher's resume rarely has "strong" evidence for everything. Do not be generous.
 
 RESUME:
 \"\"\"{resume}\"\"\"
@@ -166,7 +176,7 @@ def analyse(resume: str, jd: str, model: str, jd_file: bytes | None = None, jd_m
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         response_schema=MatchResult,      # forces the exact output format
-                        temperature=0.3,
+                        temperature=0.1,
                         max_output_tokens=8192,           # room for the full answer, so it isn't cut off
                     ),
                 )
@@ -182,6 +192,58 @@ def analyse(resume: str, jd: str, model: str, jd_file: bytes | None = None, jd_m
                 if attempt == 0:
                     time.sleep(2)
     raise last_error
+
+
+IMPORTANCE_WEIGHT = {"must_have": 3, "nice_to_have": 1}
+EVIDENCE_CREDIT = {"strong": 1.0, "partial": 0.4, "none": 0.0}
+DOWNGRADE = {"strong": "partial", "partial": "none", "none": "none"}
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9+#]+", " ", text.lower())
+
+
+def verify_evidence(requirements: list[dict], resume: str) -> list[dict]:
+    """Don't trust the AI blindly: the evidence quote must actually appear in the resume."""
+    resume_words = set(_norm(resume).split())
+    checked = []
+    for r in requirements:
+        r = dict(r)
+        r["importance"] = r.get("importance") if r.get("importance") in IMPORTANCE_WEIGHT else "must_have"
+        level = r.get("evidence_level") if r.get("evidence_level") in EVIDENCE_CREDIT else "none"
+        words = [w for w in _norm(r.get("evidence", "")).split() if len(w) > 2]
+        if level != "none":
+            if not words:                                   # claims evidence but quotes nothing
+                level = "none"
+            else:
+                overlap = sum(w in resume_words for w in words) / len(words)
+                if overlap < 0.3:
+                    level = "none"                          # quote isn't in the resume at all: made up
+                elif overlap < 0.6:
+                    level = DOWNGRADE[level]                # only loosely matches the resume
+        r["evidence_level"] = level
+        checked.append(r)
+    return checked
+
+
+def compute_score(requirements: list[dict]) -> tuple[int, str]:
+    """Score = weighted share of JD requirements the resume proves. Calculated in code, not by the AI."""
+    total = sum(IMPORTANCE_WEIGHT[r["importance"]] for r in requirements)
+    if total == 0:
+        return 0, ""
+    earned = sum(IMPORTANCE_WEIGHT[r["importance"]] * EVIDENCE_CREDIT[r["evidence_level"]] for r in requirements)
+    score = round(100 * earned / total)
+
+    musts = [r for r in requirements if r["importance"] == "must_have"]
+    missing_musts = sum(r["evidence_level"] == "none" for r in musts)
+    note = ""
+    if musts:
+        share_missing = missing_musts / len(musts)
+        if share_missing >= 0.5 and score > 35:
+            score, note = 35, f"Capped at 35: {missing_musts} of {len(musts)} must-have requirements are missing."
+        elif share_missing >= 0.25 and score > 60:
+            score, note = 60, f"Capped at 60: {missing_musts} of {len(musts)} must-have requirements are missing."
+    return score, note
 
 
 def score_label(score: int) -> str:
@@ -259,27 +321,61 @@ if st.button("Analyse my fit", type="primary", use_container_width=True):
 
     st.session_state["runs"] = st.session_state.get("runs", 0) + 1
 
-    # --- Score ---
-    score = int(result.get("match_score", 0))
+    # --- Input checks ---
+    if not result.get("is_resume"):
+        st.error("The uploaded resume doesn't look like a resume. Please upload your resume PDF.")
+        st.stop()
+    if not result.get("is_job_description"):
+        st.error("The job description doesn't look like a real job posting. Please paste or upload the actual JD.")
+        st.stop()
+    reqs = verify_evidence(result.get("requirements", []), resume_text)
+    if len(reqs) < 3:
+        st.error("Couldn't find enough requirements in this job description. Try pasting the full JD text.")
+        st.stop()
+
+    # --- Score (calculated from evidence, not chosen by the AI) ---
+    score, cap_note = compute_score(reqs)
     st.divider()
+    if result.get("role_title"):
+        st.caption(f"Role: **{result['role_title']}**")
     c1, c2 = st.columns([1, 2])
     c1.metric("Match score", f"{score}/100")
     c2.markdown(f"### {score_label(score)}")
-    c2.write(result.get("verdict", ""))
+    c2.write(result.get("summary", ""))
     st.progress(min(max(score, 0), 100) / 100)
+    if cap_note:
+        st.caption(f"⚠️ {cap_note}")
+    with st.expander("How is this score calculated?"):
+        st.markdown(
+            "Each requirement in the JD is checked against your resume. **Must-haves count 3×**, nice-to-haves 1×. "
+            "**Strong** evidence (you actually used it in a project/job) = full credit, **partial** (only listed "
+            "in skills, or a related skill) = 40%, **none** = 0. Missing many must-haves caps the score. "
+            "Evidence quotes are checked against your resume text."
+        )
 
-    # --- Skills ---
+    # --- Requirement-by-requirement breakdown ---
+    icon = {"strong": "✅", "partial": "🟡", "none": "❌"}
+    tag = {"must_have": "Must-have", "nice_to_have": "Nice-to-have"}
+    order = {"none": 0, "partial": 1, "strong": 2}
+    shown = [r for r in reqs if r["evidence_level"] == "strong"]
+    gaps = sorted([r for r in reqs if r["evidence_level"] != "strong"],
+                  key=lambda r: (r["importance"] != "must_have", order[r["evidence_level"]]))
+
     left, right = st.columns(2)
     with left:
-        st.subheader("✅ You already show")
-        for s in result.get("matched_skills", []):
-            st.markdown(f"- {s}")
+        st.subheader("✅ You clearly show")
+        if not shown:
+            st.write("Nothing with strong evidence yet. See the gaps on the right.")
+        for r in shown:
+            st.markdown(f"**{r['requirement']}** · _{tag[r['importance']]}_")
+            st.caption(f"“{r.get('evidence', '')}”")
     with right:
-        st.subheader("⚠️ Missing or weak")
-        for m in result.get("missing_skills", []):
-            with st.expander(m.get("skill", "")):
-                st.markdown(f"**Why it matters:** {m.get('why_it_matters', '')}")
-                st.markdown(f"**How to fix:** {m.get('how_to_fix', '')}")
+        st.subheader("⚠️ Gaps to fix")
+        for r in gaps:
+            with st.expander(f"{icon[r['evidence_level']]} {r['requirement']} · {tag[r['importance']]}"):
+                if r["evidence_level"] == "partial" and r.get("evidence"):
+                    st.markdown(f"**Found only:** “{r['evidence']}”")
+                st.markdown(f"**How to fix:** {r.get('how_to_fix', '') or 'Add a project or experience that shows this.'}")
 
     # --- Rewrites ---
     st.subheader("✍️ Bullet points, rewritten for this JD")
@@ -298,4 +394,4 @@ if st.button("Analyse my fit", type="primary", use_container_width=True):
     if FEEDBACK_URL:
         st.link_button("💬 Was this useful? Give 30-second feedback", FEEDBACK_URL, use_container_width=True)
 
-st.caption("Built by Satvik · Feedback welcome")
+st.caption("Built by [Your Name] · Feedback welcome")
